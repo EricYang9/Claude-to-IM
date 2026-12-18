@@ -62,3 +62,50 @@ it('attempts card creation only once per turn on failure', async () => {
   }
   assert.equal(count, 2);
 });
+
+for (const reason of ['expired', 'sdk-rejection', 'long', 'history']) {
+  it('continues on the original card after ' + reason, async () => {
+    const a = new FeishuAdapter() as any;
+    const writes: any[] = [];
+    const sequences: number[] = [];
+    let streamCalls = 0;
+    const record = (p: any) => {
+      assert.equal(p.path.card_id, 'same');
+      sequences.push(p.data.sequence);
+    };
+    a.restClient = {
+      im: { message: { create: async () => ({ data: { message_id: 'msg' } }) } },
+      cardkit: { v1: {
+        card: {
+          create: async () => ({ data: { card_id: 'same' } }),
+          settings: async (p: any) => { record(p); return {code: 0}; },
+          update: async (p: any) => { record(p); writes.push(p.data.card.data); return {code: 0}; },
+        },
+        cardElement: { content: async (p: any) => {
+          record(p);
+          streamCalls++;
+          if (reason === 'sdk-rejection') throw { response: {data: {code: 300309}} };
+          return {code: 300309};
+        } },
+      } },
+    };
+    await a.createStreamingCard('chat');
+    const state = a.activeCards.get('chat');
+    if (reason === 'long') state.startTime -= 12 * 60_000;
+    if (reason === 'history') state.toolCalls = Array.from({length: 8}, (_, i) => ({
+      id: String(i), name: 'step-' + i, status: 'complete',
+    }));
+    a.onStreamText('chat', 'first');
+    await state.inFlight;
+    assert.equal(streamCalls, ['long', 'history'].includes(reason) ? 0 : 1);
+    assert.match(writes[0], /first/);
+    if (reason === 'history') assert.match(writes[0], /collapsible_panel/);
+    state.lastUpdateAt = 0;
+    a.onStreamText('chat', 'second');
+    assert.equal(await a.onStreamEnd('chat', 'completed', 'done'), true);
+    assert.match(writes[1], /second/);
+    assert.match(writes[2], /done/);
+    assert.deepEqual(sequences, [1,2,3,4]);
+    assert.equal(a.hasActiveCard('chat'), false);
+  });
+}

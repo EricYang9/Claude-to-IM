@@ -34,6 +34,7 @@ import {
   buildCardContent,
   buildPostContent,
   buildStreamingContent,
+  previewText,
   buildFinalCardJson,
   buildPermissionButtonCard,
   formatElapsed,
@@ -55,10 +56,19 @@ interface FeishuCardState {
   sequence: number;
   startTime: number;
   toolCalls: ToolCallInfo[];
-  thinking: boolean;
+  heartbeat: ReturnType<typeof setInterval>;
+  inFlight?: Promise<void>;
+  dirty: boolean;
+  fullCard: boolean;
+  finishing: boolean;
   pendingText: string | null;
   lastUpdateAt: number;
   throttleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+function cardErrorCode(error: unknown): number {
+  const err = error as { response?: { data?: { code?: number } }; code?: number; message?: string };
+  return Number(err?.response?.data?.code ?? err?.code ?? err?.message);
 }
 
 /** Streaming card throttle interval (ms). */
@@ -218,6 +228,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     // Clean up active cards
     for (const [, state] of this.activeCards) {
+      clearInterval(state.heartbeat);
       if (state.throttleTimer) clearTimeout(state.throttleTimer);
     }
     this.activeCards.clear();
@@ -438,7 +449,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
         sequence: 0,
         startTime: Date.now(),
         toolCalls: [],
-        thinking: true,
+        fullCard: false,
+        dirty: false,
+        finishing: false,
+        heartbeat: setInterval(() => {
+          const state = this.activeCards.get(chatId);
+          if (state) this.updateCardContent(chatId, state.pendingText || '');
+        }, 15000).unref(),
         pendingText: null,
         lastUpdateAt: 0,
         throttleTimer: null,
@@ -459,53 +476,81 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const state = this.activeCards.get(chatId);
     if (!state || !this.restClient) return;
 
-    // Clear thinking state once text arrives
-    if (state.thinking && text.trim()) {
-      state.thinking = false;
-    }
+    if (state.finishing) return;
     state.pendingText = text;
-
-    const elapsed = Date.now() - state.lastUpdateAt;
-    if (elapsed < CARD_THROTTLE_MS && state.lastUpdateAt > 0) {
-      // Schedule trailing-edge flush
-      if (!state.throttleTimer) {
-        state.throttleTimer = setTimeout(() => {
-          state.throttleTimer = null;
-          this.flushCardUpdate(chatId);
-        }, CARD_THROTTLE_MS - elapsed);
-      }
-      return;
+    state.dirty = true;
+    if (state.inFlight || state.throttleTimer) return;
+    const delay = (state.fullCard ? 1500 : CARD_THROTTLE_MS) - (Date.now() - state.lastUpdateAt);
+    if (delay > 0) {
+      state.throttleTimer = setTimeout(() => {
+        state.throttleTimer = null;
+        this.flushCardUpdate(chatId);
+      }, delay);
+    } else {
+      this.flushCardUpdate(chatId);
     }
-
-    // Clear pending timer and flush immediately
-    if (state.throttleTimer) {
-      clearTimeout(state.throttleTimer);
-      state.throttleTimer = null;
-    }
-    this.flushCardUpdate(chatId);
   }
 
-  /**
-   * Flush pending card update to Feishu API.
-   */
+  private async closeStream(state: FeishuCardState): Promise<void> {
+    if (state.fullCard || !this.restClient) return;
+    try {
+      const result = await this.restClient.cardkit.v1.card.settings({
+        path: { card_id: state.cardId },
+        data: { settings: JSON.stringify({ config: { streaming_mode: false } }), sequence: ++state.sequence },
+      });
+      if (result.code && result.code !== 300309) throw new Error(String(result.code));
+    } catch (error) {
+      if (cardErrorCode(error) !== 300309) throw error;
+    }
+    state.fullCard = true;
+  }
+
+  private async replaceCard(state: FeishuCardState, json: string): Promise<void> {
+    if (!this.restClient) throw new Error('Feishu client stopped');
+    const result = await this.restClient.cardkit.v1.card.update({
+      path: { card_id: state.cardId },
+      data: { card: { type: 'card_json', data: json }, sequence: ++state.sequence },
+    });
+    if (result.code) throw new Error(String(result.code));
+  }
+
+  private async publishProgress(state: FeishuCardState): Promise<void> {
+    if (!this.restClient) return;
+    const elapsed = Date.now() - state.startTime;
+    // Full updates support expandable history and outlive the streaming window.
+    if (state.toolCalls.length > 4 || elapsed >= 8 * 60_000) await this.closeStream(state);
+    if (!state.fullCard) {
+      const content = buildStreamingContent(state.pendingText || '', state.toolCalls)
+        + '\n\n⏱ ' + formatElapsed(elapsed);
+      try {
+        const result = await this.restClient.cardkit.v1.cardElement.content({
+          path: { card_id: state.cardId, element_id: 'streaming_content' },
+          data: { content, sequence: ++state.sequence },
+        });
+        if (!result.code) return;
+        if (result.code !== 300309) throw new Error(String(result.code));
+      } catch (error) {
+        if (cardErrorCode(error) !== 300309) throw error;
+      }
+      state.fullCard = true;
+    }
+    await this.replaceCard(state, buildFinalCardJson(previewText(state.pendingText || ''), state.toolCalls,
+      { status: '🔄 执行中', elapsed: formatElapsed(elapsed) }));
+  }
+
   private flushCardUpdate(chatId: string): void {
     const state = this.activeCards.get(chatId);
-    if (!state || !this.restClient) return;
-
-    const content = buildStreamingContent(state.pendingText || '', state.toolCalls);
-
-    state.sequence++;
-    const seq = state.sequence;
-    const cardId = state.cardId;
-
+    if (!state || state.finishing || state.inFlight || !this.restClient) return;
+    state.dirty = false;
     state.lastUpdateAt = Date.now();
-    this.restClient.cardkit.v1.cardElement.content({
-      path: { card_id: cardId, element_id: 'streaming_content' },
-      data: { content, sequence: seq },
-    }).then((res) => {
-      if (res.code) throw new Error(String(res.code));
-    }).catch((err: unknown) => {
-      console.warn('[feishu-adapter] streamContent failed:', err instanceof Error ? err.message : err);
+    // Serialize sequence numbers and coalesce deltas while the previous write is pending.
+    state.inFlight = this.publishProgress(state).catch(error => {
+      console.warn('[feishu-adapter] Card progress failed:', cardErrorCode(error) || 'request failed');
+    }).finally(() => {
+      state.inFlight = undefined;
+      if (state.dirty && !state.finishing && this.activeCards.get(chatId) === state) {
+        this.updateCardContent(chatId, state.pendingText || '');
+      }
     });
   }
 
@@ -537,22 +582,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const state = this.activeCards.get(chatId);
     if (!state || !this.restClient) return false;
 
-    // Clear any pending throttle timer
-    if (state.throttleTimer) {
-      clearTimeout(state.throttleTimer);
-      state.throttleTimer = null;
-    }
-
+    state.finishing = true;
+    clearInterval(state.heartbeat);
+    if (state.throttleTimer) clearTimeout(state.throttleTimer);
     try {
-      // Step 1: Close streaming mode
-      state.sequence++;
-      const closed = await this.restClient.cardkit.v1.card.settings({
-        path: { card_id: state.cardId },
-        data: { settings: JSON.stringify({ config: { streaming_mode: false } }), sequence: state.sequence },
-      });
-      if (closed.code) throw new Error(String(closed.code));
-
-      // Step 2: Build and apply final card
+      await state.inFlight;
+      await this.closeStream(state);
       const statusLabels: Record<string, string> = {
         completed: '✅ Completed',
         interrupted: '⚠️ Interrupted',
@@ -564,14 +599,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
         elapsed: formatElapsed(elapsedMs),
       };
 
-      const finalCardJson = buildFinalCardJson(responseText, state.toolCalls, footer);
+      const finished: ToolCallInfo[] = state.toolCalls.map(tool => tool.status === 'running'
+        ? { ...tool, status: 'error', endedAt: Date.now(), error: status === 'interrupted' ? '已中断' : '未收到执行结果' }
+        : tool);
+      const finalCardJson = buildFinalCardJson(responseText, finished, footer);
 
-      state.sequence++;
-      const updated = await this.restClient.cardkit.v1.card.update({
-        path: { card_id: state.cardId },
-        data: { card: { type: 'card_json', data: finalCardJson }, sequence: state.sequence },
-      });
-      if (updated.code) throw new Error(String(updated.code));
+      await this.replaceCard(state, finalCardJson);
 
       console.log(`[feishu-adapter] Card finalized: cardId=${state.cardId}, status=${status}, elapsed=${formatElapsed(elapsedMs)}`);
       return true;
@@ -590,6 +623,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.cardCreatePromises.delete(chatId);
     const state = this.activeCards.get(chatId);
     if (!state) return;
+    clearInterval(state.heartbeat);
     if (state.throttleTimer) {
       clearTimeout(state.throttleTimer);
     }

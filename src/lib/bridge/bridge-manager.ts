@@ -13,6 +13,7 @@ import type { BaseChannelAdapter } from './channel-adapter.js';
 // Side-effect import: triggers self-registration of all adapter factories
 import './adapters/index.js';
 import * as router from './channel-router.js';
+import { recordTool, containsSensitiveParameter } from './tool-progress.js';
 import * as engine from './conversation-engine.js';
 import * as broker from './permission-broker.js';
 import { deliver, deliverRendered } from './delivery-layer.js';
@@ -670,14 +671,8 @@ async function handleMessage(
     try { adapter.onStreamText!(msg.address.chatId, fullText); } catch { /* non-critical */ }
   } : undefined;
 
-  const onToolEvent = hasStreamingCards ? (toolId: string, toolName: string, status: 'running' | 'complete' | 'error') => {
-    if (toolName) {
-      toolCallTracker.set(toolId, { id: toolId, name: toolName, status });
-    } else {
-      // tool_result doesn't carry name — update existing entry's status
-      const existing = toolCallTracker.get(toolId);
-      if (existing) existing.status = status;
-    }
+  const onToolEvent: engine.OnToolEvent | undefined = hasStreamingCards ? (id, name, status, data) => {
+    recordTool(toolCallTracker, id, name, status, data);
     try {
       adapter.onToolEvent!(msg.address.chatId, Array.from(toolCallTracker.values()));
     } catch { /* non-critical */ }
@@ -728,9 +723,12 @@ async function handleMessage(
         await deliverResponse(adapter, msg.address, result.responseText, binding.codepilotSessionId, msg.messageId);
       }
     } else if (result.hasError) {
+      const safeError = adapter.channelType === 'feishu' && containsSensitiveParameter(result.errorMessage)
+        ? '执行失败，错误信息含敏感参数，已隐藏。'
+        : result.errorMessage;
       const errorResponse: OutboundMessage = {
         address: msg.address,
-        text: `<b>Error:</b> ${escapeHtml(result.errorMessage)}`,
+        text: `<b>Error:</b> ${escapeHtml(safeError)}`,
         parseMode: 'HTML',
         replyToMessageId: msg.messageId,
       };

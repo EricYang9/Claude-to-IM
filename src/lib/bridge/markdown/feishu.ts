@@ -119,9 +119,11 @@ export function htmlToFeishuMarkdown(html: string): string {
  */
 export function buildToolProgressMarkdown(tools: ToolCallInfo[]): string {
   if (tools.length === 0) return '';
-  const lines = tools.map((tc) => {
+  const now = Date.now();
+  const lines = tools.map(tc => {
     const icon = tc.status === 'running' ? '🔄' : tc.status === 'complete' ? '✅' : '❌';
-    return `${icon} \`${tc.name}\``;
+    const elapsed = tc.startedAt == null ? '' : ' · ' + formatElapsed(Math.max(0, (tc.endedAt ?? now) - tc.startedAt));
+    return icon + ' ' + tc.name + elapsed + (tc.error ? ' — ' + tc.error : '');
   });
   return lines.join('\n');
 }
@@ -142,9 +144,13 @@ export function formatElapsed(ms: number): string {
  * Build the body elements array for a streaming card update.
  * Combines main text content with tool progress.
  */
+export function previewText(text: string): string {
+  return text.length <= 4500 ? text : '…' + text.slice(-4500);
+}
+
 export function buildStreamingContent(text: string, tools: ToolCallInfo[]): string {
-  let content = text || '';
-  const toolMd = buildToolProgressMarkdown(tools);
+  let content = previewText(text);
+  const toolMd = buildToolProgressMarkdown(tools.slice(-4));
   if (toolMd) {
     content = content ? `${content}\n\n${toolMd}` : toolMd;
   }
@@ -161,20 +167,38 @@ export function buildFinalCardJson(
 ): string {
   const elements: Array<Record<string, unknown>> = [];
 
-  // Main text content
-  let content = preprocessFeishuMarkdown(text);
-  const toolMd = buildToolProgressMarkdown(tools);
-  if (toolMd) {
-    content = content ? `${content}\n\n${toolMd}` : toolMd;
-  }
+  const content = preprocessFeishuMarkdown(text);
+  if (content) elements.push({ tag: 'markdown', content });
 
-  if (content) {
-    elements.push({
-      tag: 'markdown',
-      content,
-      text_align: 'left',
-      text_size: 'normal',
-    });
+  // Keep the response intact. Bound the optional history to CardKit's byte budget.
+  const recent = tools.slice(-4);
+  const earlier = tools.slice(0, -4);
+  const running = earlier.filter(t => t.status === 'running').slice(-4);
+  const visible = [...running, ...recent];
+  const history = earlier.filter(t => !running.includes(t));
+  const errors = tools.filter(t => t.status === 'error');
+  if (tools.length && Buffer.byteLength(JSON.stringify(content)) < 26000) {
+    const summary = ['共 ' + tools.length + ' 步'];
+    if (errors.length) summary.push(errors.length + ' 步出错');
+    if (content) elements.push({ tag: 'hr' });
+    elements.push({ tag: 'markdown', content: '**' + summary.join(' · ') + '**\n' + buildToolProgressMarkdown(visible) });
+    const lastError = errors.at(-1);
+    if (lastError && !visible.includes(lastError)) {
+      elements.push({ tag: 'markdown', content: '最近错误：' + buildToolProgressMarkdown([lastError]) });
+    }
+    if (history.length) {
+      const budget = 28000 - Buffer.byteLength(JSON.stringify(elements));
+      const lines = buildToolProgressMarkdown(history.slice(-60)).split('\n');
+      while (lines.length && Buffer.byteLength(JSON.stringify(lines)) > budget) lines.shift();
+      if (lines.length) {
+        const title = '历史步骤 · ' + (lines.length < history.length ? '最近 ' : '') + lines.length + ' 步';
+        elements.push({
+          tag: 'collapsible_panel', expanded: false,
+          header: { title: { tag: 'plain_text', content: title } },
+          elements: [{ tag: 'markdown', content: lines.join('\n') }],
+        });
+      }
+    }
   }
 
   // Footer

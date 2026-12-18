@@ -171,6 +171,9 @@ export interface StreamingPreviewState {
 
 /** Tool call tracking for streaming card progress display */
 export interface ToolCallInfo {
+  startedAt?: number;
+  endedAt?: number;
+  error?: string;
   id: string;
   name: string;
   status: 'running' | 'complete' | 'error';

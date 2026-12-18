@@ -12,6 +12,7 @@
 import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
 import type { ChannelAddress, OutboundMessage } from './types.js';
 import type { BaseChannelAdapter } from './channel-adapter.js';
+import { containsSensitiveParameter } from './tool-progress.js';
 import { deliver } from './delivery-layer.js';
 import { getBridgeContext } from './context.js';
 import { escapeHtml } from './adapters/telegram-utils.js';
@@ -52,7 +53,10 @@ export async function forwardPermissionRequest(
   console.log(`[permission-broker] Forwarding permission request: ${permissionRequestId} tool=${toolName} channel=${adapter.channelType}`);
 
   // Format the input summary (truncated)
-  const inputStr = JSON.stringify(toolInput, null, 2);
+  const serialized = JSON.stringify(toolInput, null, 2) ?? '';
+  const inputStr = adapter.channelType === 'feishu' && containsSensitiveParameter(serialized)
+    ? '可能包含敏感参数，已隐藏。请在可信终端核对后再批准。'
+    : serialized;
   const truncatedInput = inputStr.length > 300
     ? inputStr.slice(0, 300) + '...'
     : inputStr;

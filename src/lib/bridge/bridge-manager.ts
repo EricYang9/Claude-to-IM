@@ -809,6 +809,11 @@ async function handleCommand(
   }
 
   let response = '';
+  const controls = getBridgeContext().llm.sessionControls;
+  const controlsHelp = controls ? [
+    '/model [name|default] - Show or change session model',
+    '/effort [level|default] - Show or change reasoning effort',
+  ] : [];
 
   switch (command) {
     case '/start':
@@ -822,6 +827,7 @@ async function handleCommand(
         '/bind &lt;session_id&gt; - Bind to existing session',
         '/cwd /path - Change working directory',
         '/mode plan|code|ask - Change mode',
+        ...controlsHelp,
         '/status - Show current status',
         '/sessions - List recent sessions',
         '/stop - Stop current session',
@@ -899,9 +905,17 @@ async function handleCommand(
       break;
     }
 
+    case '/model':
+    case '/effort': {
+      response = controls
+        ? escapeHtml(controls.command(router.resolve(msg.address), command, args))
+        : 'This runtime does not support session model controls.';
+      break;
+    }
+
     case '/status': {
       const binding = router.resolve(msg.address);
-      response = formatStatusResponse(binding);
+      response = formatStatusResponse(binding, controls?.describe(binding));
       break;
     }
 
@@ -962,6 +976,7 @@ async function handleCommand(
         '/bind &lt;session_id&gt; - Bind to existing session',
         '/cwd /path - Change working directory',
         '/mode plan|code|ask - Change mode',
+        ...controlsHelp,
         '/status - Show current status',
         '/sessions - List recent sessions',
         '/stop - Stop current session',
@@ -985,7 +1000,7 @@ async function handleCommand(
   }
 }
 
-export function formatStatusResponse(binding: ChannelBinding): string {
+export function formatStatusResponse(binding: ChannelBinding, settings?: { model: string; effort: string }): string {
   return [
     '<b>Bridge Status</b>',
     '',
@@ -993,7 +1008,8 @@ export function formatStatusResponse(binding: ChannelBinding): string {
     `Code Session ID: <code>${escapeHtml(binding.sdkSessionId || 'unset')}</code>`,
     `CWD: <code>${escapeHtml(binding.workingDirectory || '~')}</code>`,
     `Mode: <b>${binding.mode}</b>`,
-    `Model: <code>${binding.model || 'default'}</code>`,
+    `Model: <code>${escapeHtml(settings?.model || binding.model || 'default')}</code>`,
+    ...(settings ? [`Reasoning effort: <code>${escapeHtml(settings.effort)}</code>`] : []),
   ].join('\n');
 }
 

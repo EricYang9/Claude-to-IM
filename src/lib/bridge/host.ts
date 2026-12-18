@@ -217,7 +217,14 @@ export interface StreamChatParams {
   onRuntimeStatusChange?: (status: string) => void;
 }
 
+export interface SessionControls {
+  describe(binding: ChannelBinding): { model: string; effort: string };
+  command(binding: ChannelBinding, command: '/model' | '/effort', args: string): string;
+}
+
 export interface LLMProvider {
+  /** Optional session-specific model and reasoning controls. Responses are plain text. */
+  sessionControls?: SessionControls;
   /**
    * Start a streaming chat with the LLM.
    * Returns a ReadableStream of SSE-formatted strings.

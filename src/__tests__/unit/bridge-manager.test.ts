@@ -192,3 +192,40 @@ function createMinimalStore(settings: Record<string, string> = {}): BridgeStore 
     setChannelOffset: () => {},
   };
 }
+
+it('routes model and effort to the bound session and includes settings in status', async () => {
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  const store = createMinimalStore();
+  store.getChannelBinding = () => ({
+    codepilotSessionId: 'session-1', sdkSessionId: 'thread-1', mode: 'code',
+  } as ChannelBinding);
+  store.getSession = id => ({ id, working_directory: '/tmp', model: '' });
+  const responses: string[] = [];
+  const adapter = {
+    channelType: 'feishu',
+    send: async (msg: { text: string }) => {
+      responses.push(msg.text);
+      return { ok: true, messageId: 'sent' };
+    },
+  };
+  initBridgeContext({
+    store,
+    llm: {
+      streamChat: () => { throw new Error('command should not start a turn'); },
+      sessionControls: {
+        describe: () => ({ model: 'test-model', effort: 'high' }),
+        command: (binding, cmd, arg) => [binding.codepilotSessionId, cmd, arg].join(' '),
+      },
+    },
+    permissions: {} as any, lifecycle: {} as any,
+  });
+  for (const text of ['/model test-model', '/effort high', '/status', '/help']) {
+    await _testOnly.handleMessage(adapter as any, {
+      address: { channelType: 'feishu', chatId: 'settings' }, text, messageId: text, timestamp: Date.now(),
+    });
+  }
+  assert.equal(responses[0], 'session-1 /model test-model');
+  assert.equal(responses[1], 'session-1 /effort high');
+  assert.match(responses[2], /thread-1[\s\S]*test-model[\s\S]*high/);
+  assert.match(responses[3], /\/model[\s\S]*\/effort/);
+});

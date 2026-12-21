@@ -213,6 +213,7 @@ it('routes model and effort to the bound session and includes settings in status
     llm: {
       streamChat: () => { throw new Error('command should not start a turn'); },
       sessionControls: {
+        help: ['/model test-model', '/effort high', '/model default', '/effort default'],
         describe: () => ({ model: 'test-model', effort: 'high' }),
         command: (binding, cmd, arg) => [binding.codepilotSessionId, cmd, arg].join(' '),
       },
@@ -227,5 +228,5 @@ it('routes model and effort to the bound session and includes settings in status
   assert.equal(responses[0], 'session-1 /model test-model');
   assert.equal(responses[1], 'session-1 /effort high');
   assert.match(responses[2], /thread-1[\s\S]*test-model[\s\S]*high/);
-  assert.match(responses[3], /\/model[\s\S]*\/effort/);
+  assert.match(responses[3], /model test-model[\s\S]*effort high[\s\S]*model default[\s\S]*effort default/);
 });

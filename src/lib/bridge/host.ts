@@ -218,6 +218,7 @@ export interface StreamChatParams {
 }
 
 export interface SessionControls {
+  readonly help?: readonly string[];
   describe(binding: ChannelBinding): { model: string; effort: string };
   command(binding: ChannelBinding, command: '/model' | '/effort', args: string): string;
 }

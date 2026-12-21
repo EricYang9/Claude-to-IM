@@ -808,10 +808,10 @@ async function handleCommand(
 
   let response = '';
   const controls = getBridgeContext().llm.sessionControls;
-  const controlsHelp = controls ? [
+  const controlsHelp = controls?.help?.map(escapeHtml) ?? (controls ? [
     '/model [name|default] - Show or change session model',
     '/effort [level|default] - Show or change reasoning effort',
-  ] : [];
+  ] : []);
 
   switch (command) {
     case '/start':
